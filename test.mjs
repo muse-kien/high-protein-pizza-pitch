@@ -6,7 +6,7 @@
 // and same sha256). Exits non-zero on any failure.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -47,6 +47,53 @@ try {
   check("gate: no trailing newline", !textA.endsWith("\n"));
   check("determinism: two runs byte-identical", textA === textB);
   check("determinism: sha256 identical", shaA === shaB, shaA.slice(0, 16));
+
+  // Zero-env-override default path: `node main.ts` with no args and no
+  // MAKEFUN_OUTPUT_DIR in the environment must write exactly
+  // /output/entry.txt (595 bytes, no trailing newline). Any pre-existing
+  // file there is restored afterwards.
+  const defaultPath = "/output/entry.txt";
+  const hadDefault = existsSync(defaultPath);
+  const savedDefault = hadDefault ? readFileSync(defaultPath) : null;
+  const beforeList = existsSync("/output") ? readdirSync("/output").sort() : [];
+  try {
+    const cleanEnv = { ...process.env };
+    delete cleanEnv.MAKEFUN_OUTPUT_DIR;
+    const r0 = spawnSync("node", ["main.ts"], { cwd: root, encoding: "utf8", env: cleanEnv });
+    check("default path: node main.ts (no args, clean env) exits 0", r0.status === 0, r0.stderr.trim());
+    const defaultText = readFileSync(defaultPath, "utf8");
+    check("default path: writes /output/entry.txt", existsSync(defaultPath));
+    check(
+      "default path: 595 bytes, no trailing newline",
+      Buffer.byteLength(defaultText, "utf8") === 595 && !defaultText.endsWith("\n"),
+      `${Buffer.byteLength(defaultText, "utf8")} bytes`,
+    );
+    check(
+      "default path: sha256 matches expected",
+      createHash("sha256").update(defaultText, "utf8").digest("hex") ===
+        "39139ffbbae9c28d4bf2ac1123c2ff34363ed6893d7af20173cd91d5584ba215",
+    );
+    check("default path: LF-only, no CR", !defaultText.includes("\r"));
+    const expectedList = hadDefault
+      ? beforeList
+      : [...beforeList, "entry.txt"].sort();
+    check(
+      "default path: run adds exactly entry.txt to /output",
+      JSON.stringify(readdirSync("/output").sort()) === JSON.stringify(expectedList),
+      readdirSync("/output").join(","),
+    );
+  } finally {
+    if (hadDefault) writeFileSync(defaultPath, savedDefault);
+    else rmSync(defaultPath, { force: true });
+  }
+
+  // Recursive directory creation: main.ts must create missing parent
+  // directories (a nested path that does not exist yet).
+  const nestedOut = join(dir, "deep", "nested", "entry.txt");
+  const rNested = spawnSync("node", ["main.ts", nestedOut], { cwd: root, encoding: "utf8" });
+  check("recursive mkdir: nested output path exits 0", rNested.status === 0, rNested.stderr.trim());
+  const nestedText = readFileSync(nestedOut, "utf8");
+  check("recursive mkdir: nested output byte-identical to pitch", nestedText === textA);
 
   // Required pitch content, per the brief.
   const required = [
